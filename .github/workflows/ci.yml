@@ -1,0 +1,126 @@
+name: CI
+
+# Déclenchement : chaque pull request, et chaque push sur main uniquement.
+on:
+  pull_request:
+  push:
+    branches: [ main ]
+
+# Les jobs n'ont que le droit de LIRE le dépôt.
+permissions:
+  contents: read
+
+# Bonus : annule l'exécution en cours quand on repousse sur la même branche.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------
+  quality:
+    name: Qualité du code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Installer PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring, intl, ctype, iconv, pdo, pdo_mysql, xml
+          coverage: none
+          tools: composer:v2
+
+      - name: Valider composer.json
+        run: composer validate --strict
+
+      # --- Cache des paquets Composer (2e exécution plus rapide) ---
+      - name: Dossier de cache Composer
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: composer-${{ hashFiles('**/composer.lock') }}
+          restore-keys: composer-
+
+      - name: Installer les dépendances
+        run: composer install --prefer-dist --no-progress
+
+      - name: Style (PHP-CS-Fixer)
+        run: composer cs
+
+      - name: Analyse statique (PHPStan)
+        run: composer stan
+
+      - name: Lints Symfony
+        run: composer lint
+
+  # ---------------------------------------------------------------
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        # On attend que MySQL soit prêt avant de lancer les steps.
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      # Même URL que .env ; en --env=test, Doctrine ajoute le suffixe _test.
+      DATABASE_URL: "mysql://root:root@127.0.0.1:3306/ludotheque?serverVersion=8.4.0&charset=utf8mb4"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Installer PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring, intl, ctype, iconv, pdo, pdo_mysql, xml
+          coverage: none
+          tools: composer:v2
+
+      - name: Dossier de cache Composer
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: composer-${{ hashFiles('**/composer.lock') }}
+          restore-keys: composer-
+
+      - name: Installer les dépendances
+        run: composer install --prefer-dist --no-progress
+
+      - name: Préparer la base de test
+        run: |
+          php bin/console doctrine:database:create --env=test --if-not-exists -n
+          php bin/console doctrine:migrations:migrate --env=test -n --allow-no-migration
+          php bin/console doctrine:fixtures:load --env=test -n
+
+      - name: Lancer les tests
+        run: composer test
+
+  # ---------------------------------------------------------------
+  # Bonus (« pour aller plus loin ») : audit des dépendances.
+  # N'a besoin que de composer.lock. Supprime ce job si tu n'en veux pas.
+  audit:
+    name: Audit de sécurité
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          tools: composer:v2
+      - run: composer audit --locked
